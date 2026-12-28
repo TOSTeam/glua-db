@@ -98,7 +98,7 @@ local function UpdatePump()
 end
 
 local function DeactivateIfIdle(instance)
-    if ( instance.connection == nil and (pendingQueries[instance] or 0) <= 0 ) then
+    if ( instance.connection == nil and (pendingQueries[instance] or 0) <= 0 and instance.transaction == nil ) then
         activeInstances[instance] = nil
     end
 
@@ -217,6 +217,85 @@ local function BuildSeleniteUrl(host, username, password, database, port)
     return string.format("mysql://%s%s@%s:%d/%s", userPart, passwordPart, host, tonumber(port) or 3306, databasePart)
 end
 
+local function ExecuteQuery(instance, target, query, callback, flags, ...)
+    local seleniteModule = EnsureSeleniteModule()
+    local client = instance.connection
+    if ( !seleniteModule or !client or !client:is_connected() ) then
+        local errorText = "Selenite SQL client is not connected"
+        GLuaDB.Error(string.format("[mysql] SQL Query Error!\nQuery: %s\n%s\n", query, errorText))
+        callback(false, false, nil, errorText)
+        return
+    end
+
+    local parameters = { ... }
+    if ( istable(parameters[1]) ) then
+        parameters = parameters[1]
+    end
+
+    -- Selenite 0.9.0-pre writes multi-parameter COM_STMT_EXECUTE type blocks interleaved
+    -- with values, which real MySQL/MariaDB servers reject. Inline escaped literals until
+    -- a fixed Selenite release is pinned.
+    local queryText = query
+    if ( istable(parameters) and parameters[1] != nil ) then
+        for i = 1, #parameters do
+            local replacement, formatError = FormatSeleniteParameter(client, parameters[i], seleniteModule)
+            if ( !replacement ) then
+                local errorText = tostring(formatError)
+                GLuaDB.Error(string.format("[mysql] SQL Parameter Error!\nQuery: %s\n%s\n", query, errorText))
+                callback(false, false, nil, errorText)
+                return
+            end
+
+            local replaced
+            queryText, replaced = string.gsub(queryText, "%?", function()
+                return replacement
+            end, 1)
+            if ( replaced == 0 ) then
+                break
+            end
+        end
+    end
+
+    pendingQueries[instance] = (pendingQueries[instance] or 0) + 1
+    activeInstances[instance] = true
+    UpdatePump()
+
+    local bCompleted = false
+    local function complete(result, status, lastID, errorText)
+        if ( bCompleted ) then
+            return
+        end
+
+        bCompleted = true
+        pendingQueries[instance] = math.max(0, (pendingQueries[instance] or 0) - 1)
+        DeactivateIfIdle(instance)
+        callback(result, status, lastID, errorText)
+    end
+
+    local request, queryError = target:query(queryText, nil, {
+        on_response = function(result)
+            local lastID = 0
+            if ( istable(result) and result.last_insert_id != nil ) then
+                lastID = tonumber(result.last_insert_id) or 0
+            end
+
+            local normalized = NormalizeSeleniteResult(result)
+            complete(normalized, true, lastID, nil)
+        end,
+        on_error = function(queryErrorTable)
+            local errorText = SeleniteErrorMessage(queryErrorTable)
+            GLuaDB.Error(string.format("[mysql] SQL Query Error!\nQuery: %s\n%s\n", query, errorText))
+            complete(false, false, nil, errorText)
+        end
+    })
+
+    if ( !request ) then
+        local errorText = tostring(queryError)
+        GLuaDB.Error(string.format("[mysql] SQL Query Error!\nQuery: %s\n%s\n", query, errorText))
+        complete(false, false, nil, errorText)
+    end
+end
+
 local Driver = {
     Name = "selenite",
     Dialect = "mysql"
@@ -271,16 +350,23 @@ function Driver:Connect(instance, host, username, password, database, port, sock
             end
 
             GLuaDB.Error("[mysql] Selenite connection error: " .. errorText .. "\n")
+            if ( instance.transaction ) then
+                instance.transaction:_Abort(errorText)
+            end
         end,
         on_disconnect = function(disconnectedClient, err)
             if ( instance.connection != client ) then return end
 
+            local errorText = SeleniteErrorMessage(err)
             if ( bConnectedOnce ) then
-                GLuaDB.Error("[mysql] Selenite connection closed: " .. SeleniteErrorMessage(err) .. "\n")
+                GLuaDB.Error("[mysql] Selenite connection closed: " .. errorText .. "\n")
             end
 
             bConnectedOnce = false
             instance.connection = nil
+            if ( instance.transaction ) then
+                instance.transaction:_Abort(errorText)
+            end
             DeactivateIfIdle(instance)
             CloseClientDeferred(disconnectedClient)
         end
@@ -301,77 +387,141 @@ function Driver:Connect(instance, host, username, password, database, port, sock
 end
 
 function Driver:RawQuery(instance, query, callback, flags, ...)
+    ExecuteQuery(instance, instance.connection, query, function(result, status, lastID, errorText)
+        if ( status ) then
+            if ( callback ) then
+                GLuaDB.InvokeCallback(callback, result, true, lastID)
+            end
+            GLuaDB.Debug(true, string.format("[mysql] Query Success: %s\n", query))
+            return
+        end
+
+        if ( callback ) then
+            GLuaDB.InvokeCallback(callback, false, false, nil)
+        end
+        GLuaDB.Debug(false, string.format("[mysql] Query Failed: %s\n", query))
+    end, flags, ...)
+end
+
+function Driver:BeginTransaction(instance, tx)
     local seleniteModule = EnsureSeleniteModule()
     local client = instance.connection
     if ( !seleniteModule or !client or !client:is_connected() ) then
-        local errorText = "Selenite SQL client is not connected"
-        GLuaDB.Error(string.format("[mysql] SQL Query Error!\nQuery: %s\n%s\n", query, errorText))
-        GLuaDB.InvokeCallback(callback, false, false, nil)
+        tx:_OpenFailed("Selenite SQL client is not connected")
         return
     end
 
-    local parameters = { ... }
-    if ( istable(parameters[1]) ) then
-        parameters = parameters[1]
-    end
-
-    -- Selenite 0.9.0-pre writes multi-parameter COM_STMT_EXECUTE type blocks interleaved
-    -- with values, which real MySQL/MariaDB servers reject. Inline escaped literals until
-    -- a fixed Selenite release is pinned.
-    local queryText = query
-    if ( istable(parameters) and parameters[1] != nil ) then
-        for i = 1, #parameters do
-            local replacement, formatError = FormatSeleniteParameter(client, parameters[i], seleniteModule)
-            if ( !replacement ) then
-                GLuaDB.Error(string.format("[mysql] SQL Parameter Error!\nQuery: %s\n%s\n", query, tostring(formatError)))
-                GLuaDB.InvokeCallback(callback, false, false, nil)
-                return
-            end
-
-            local replaced
-            queryText, replaced = string.gsub(queryText, "%?", function()
-                return replacement
-            end, 1)
-            if ( replaced == 0 ) then
-                break
-            end
-        end
-    end
-
-    local function finishQuery(result, status, lastID)
-        pendingQueries[instance] = math.max(0, (pendingQueries[instance] or 0) - 1)
-        DeactivateIfIdle(instance)
-        GLuaDB.InvokeCallback(callback, result, status, lastID)
-    end
-
-    local request, queryError = client:query(queryText, nil, {
-        on_response = function(result)
-            local lastID = 0
-            if ( istable(result) and result.last_insert_id != nil ) then
-                lastID = tonumber(result.last_insert_id) or 0
-            end
-
-            local normalized = NormalizeSeleniteResult(result)
-            finishQuery(normalized, true, lastID)
-            GLuaDB.Debug(true, string.format("[mysql] Query Success: %s\n", query))
+    local backend, beginError = client:transaction({
+        on_response = function()
+            tx:_Opened()
         end,
-        on_error = function(queryErrorTable)
-            local errorText = SeleniteErrorMessage(queryErrorTable)
-            GLuaDB.Error(string.format("[mysql] SQL Query Error!\nQuery: %s\n%s\n", query, errorText))
-            finishQuery(false, false, nil)
-            GLuaDB.Debug(false, string.format("[mysql] Query Failed: %s\n", query))
+        on_error = function(errorTable)
+            tx:_OpenFailed(SeleniteErrorMessage(errorTable))
+        end
+    })
+
+    if ( !backend ) then
+        tx:_OpenFailed("Selenite transaction failed: " .. tostring(beginError))
+        return
+    end
+
+    tx.backend = backend
+end
+
+function Driver:QueryTransaction(instance, tx, query, callback, flags, ...)
+    if ( !tx.backend ) then
+        callback(false, false, nil, "Selenite transaction is not ready")
+        return
+    end
+
+    ExecuteQuery(instance, tx.backend, query, function(result, status, lastID, errorText)
+        callback(result, status, lastID, errorText)
+    end, flags, ...)
+end
+
+function Driver:CommitTransaction(instance, tx, callback)
+    local backend = tx.backend
+    if ( !backend ) then
+        callback(false, false, nil, "Selenite transaction is not ready")
+        return
+    end
+
+    local bCompleted = false
+    local function complete(result, status, lastID, errorText)
+        if ( bCompleted ) then
+            return
+        end
+
+        bCompleted = true
+        callback(result, status, lastID, errorText)
+    end
+
+    local request, commitError = backend:commit({
+        on_response = function(result)
+            complete(result, true, 0, nil)
+        end,
+        on_error = function(errorTable)
+            local errorText = SeleniteErrorMessage(errorTable)
+            GLuaDB.Error("[mysql] Transaction Error! COMMIT failed: " .. errorText .. "\n")
+            complete(false, false, nil, errorText)
         end
     })
 
     if ( !request ) then
-        GLuaDB.Error(string.format("[mysql] SQL Query Error!\nQuery: %s\n%s\n", query, tostring(queryError)))
-        GLuaDB.InvokeCallback(callback, false, false, nil)
+        local errorText = tostring(commitError)
+        GLuaDB.Error("[mysql] Transaction Error! COMMIT failed: " .. errorText .. "\n")
+        complete(false, false, nil, errorText)
+    end
+end
+
+function Driver:RollbackTransaction(instance, tx, callback)
+    local backend = tx.backend
+    if ( !backend ) then
+        callback(false, false, nil, "Selenite transaction is not ready")
         return
     end
 
-    pendingQueries[instance] = (pendingQueries[instance] or 0) + 1
-    activeInstances[instance] = true
-    UpdatePump()
+    local bCompleted = false
+    local function complete(result, status, lastID, errorText)
+        if ( bCompleted ) then
+            return
+        end
+
+        bCompleted = true
+        callback(result, status, lastID, errorText)
+    end
+
+    local request, rollbackError = backend:rollback({
+        on_response = function(result)
+            complete(result, true, 0, nil)
+        end,
+        on_error = function(errorTable)
+            local errorText = SeleniteErrorMessage(errorTable)
+            GLuaDB.Error("[mysql] Transaction Error! ROLLBACK failed: " .. errorText .. "\n")
+            complete(false, false, nil, errorText)
+        end
+    })
+
+    if ( !request ) then
+        local errorText = tostring(rollbackError)
+        GLuaDB.Error("[mysql] Transaction Error! ROLLBACK failed: " .. errorText .. "\n")
+        complete(false, false, nil, errorText)
+    end
+end
+
+function Driver:CloseTransaction(instance, tx)
+    local backend = tx.backend
+    if ( backend ) then
+        pcall(function()
+            if ( backend:is_active() ) then
+                backend:close()
+            end
+        end)
+    end
+end
+
+function Driver:OnTransactionClosed(instance, tx)
+    DeactivateIfIdle(instance)
 end
 
 function Driver:Escape(instance, text)

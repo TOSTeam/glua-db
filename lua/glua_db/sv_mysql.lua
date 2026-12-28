@@ -12,7 +12,9 @@ function GLuaDB.New(options)
         connection = nil,
         name = options.name or "mysql",
         timerPrefix = options.timerPrefix or options.name or "mysql",
-        queue = {}
+        queue = {},
+        transaction = nil,
+        deferredQueries = {}
     }, Instance)
 end
 
@@ -21,11 +23,21 @@ function Instance:GetDriver()
 end
 
 function Instance:SetModule(moduleName)
+    if ( self.transaction != nil ) then
+        GLuaDB.Error("[mysql] Transaction Error! Cannot change the module during a transaction.\n")
+        return
+    end
+
     self.module = GLuaDB.NormalizeModule(moduleName)
 end
 
 function Instance:Connect(host, username, password, database, port, socket, flags)
     port = port or 3306
+
+    if ( self.transaction != nil ) then
+        GLuaDB.Error("[mysql] Transaction Error! Cannot reconnect during a transaction.\n")
+        return
+    end
 
     local driver = self:GetDriver()
     if ( !driver ) then
@@ -37,6 +49,16 @@ function Instance:Connect(host, username, password, database, port, socket, flag
 end
 
 function Instance:RawQuery(query, callback, flags, ...)
+    if ( self.transaction != nil ) then
+        self.deferredQueries[#self.deferredQueries + 1] = {
+            query = query,
+            callback = callback,
+            flags = flags,
+            parameters = { ... }
+        }
+        return
+    end
+
     local driver = self:GetDriver()
     if ( !driver ) then
         GLuaDB.Error(string.format("[mysql] Unsupported module \"%s\"!\n", tostring(self.module)))
@@ -44,6 +66,42 @@ function Instance:RawQuery(query, callback, flags, ...)
     end
 
     driver:RawQuery(self, query, callback, flags, ...)
+end
+
+function Instance:_FlushDeferredQueries()
+    local deferred = self.deferredQueries
+    if ( #deferred == 0 ) then
+        return
+    end
+
+    self.deferredQueries = {}
+    for i = 1, #deferred do
+        local entry = deferred[i]
+        self:RawQuery(entry.query, entry.callback, entry.flags, unpack(entry.parameters))
+    end
+end
+
+function Instance:Transaction()
+    if ( self.transaction != nil ) then
+        GLuaDB.Error("[mysql] Transaction Error! A transaction is already active.\n")
+        return nil
+    end
+
+    local driver = self:GetDriver()
+    if ( !driver or !driver.BeginTransaction ) then
+        GLuaDB.Error(string.format("[mysql] Unsupported transaction module \"%s\"!\n", tostring(self.module)))
+        return nil
+    end
+
+    if ( !self:IsConnected() ) then
+        GLuaDB.Error("[mysql] Transaction Error! Database is not connected.\n")
+        return nil
+    end
+
+    local transaction = GLuaDB.NewTransaction(self)
+    self.transaction = transaction
+    driver:BeginTransaction(self, transaction)
+    return transaction
 end
 
 function Instance:Queue(queryString, callback, parameters)
@@ -78,8 +136,17 @@ end
 
 function Instance:Disconnect()
     local driver = self:GetDriver()
+    local transaction = self.transaction
+    if ( transaction ) then
+        transaction:_Abort("connection disconnected", true)
+    end
+
     if ( driver and driver.Disconnect ) then
         driver:Disconnect(self)
+    end
+
+    if ( transaction ) then
+        self:_FlushDeferredQueries()
     end
 end
 

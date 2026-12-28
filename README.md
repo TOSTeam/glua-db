@@ -14,6 +14,8 @@ and [Selenite](https://github.com/blueshank-gh/selenite) backends.
 - `lua/glua_db/sh_dialect.lua` holds per-database SQL rendering rules.
 - `lua/glua_db/sh_query.lua` holds the query builder. It renders SQL at
   `Execute()` time through the active dialect.
+- `lua/glua_db/sh_transaction.lua` holds the transaction object and its
+  serialized operation queue.
 - `lua/glua_db/sv_driver_*.lua` holds the SQLite, mysqloo, and Selenite drivers.
 - `lua/glua_db/sv_mysql.lua` creates the default instance and exposes the
   legacy `mysql` global.
@@ -41,6 +43,47 @@ while at least one Selenite instance is active, enforces
 `sv_hibernate_think 1`, maps `selenite.sql.null` to `nil`, and formats query
 parameters because Selenite `0.9.0-pre` mis-encodes multi-parameter prepared
 statements on real MySQL/MariaDB servers.
+
+## Transactions
+
+All drivers expose the same transaction surface: begin, query, commit,
+rollback, and close. Savepoints and isolation levels are not exposed because
+they are not available through every driver.
+
+```lua
+local tx = mysql:Transaction()
+if ( !tx ) then return end
+
+local query = tx:Select("ax_characters")
+query:Where("id", characterID)
+query:Callback(function(rows, status)
+    if ( !status ) then
+        tx:Rollback()
+        return
+    end
+
+    local update = tx:Update("ax_characters")
+    update:Update("lastPlayed", os.time())
+    update:Where("id", characterID)
+    update:Execute()
+
+    tx:Commit(function(result, ok)
+        -- ok is true on success
+    end)
+end)
+query:Execute()
+```
+
+- `tx:Select/Insert/InsertIgnore/Update/Delete/Create/Alter/Drop/Truncate`
+  build queries bound to the transaction.
+- `tx:RawQuery` and `tx:Queue` work with the new transaction context.
+- Only one transaction can be open per instance. Nested transactions are rejected.
+- Normal queries on the instance are deferred until the transaction closes.
+- If a transaction query fails, `Commit` rolls the transaction back and returns
+  `status == false` to its callback. Call `Rollback` explicitly to close it.
+- Selenite uses the native `client:transaction()` API. SQLite and mysqloo use
+  `BEGIN`/`COMMIT`/`ROLLBACK` on the same connection, serialized through the
+  transaction queue.
 
 ## Compatibility
 

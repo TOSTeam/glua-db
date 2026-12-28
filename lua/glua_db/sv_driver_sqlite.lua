@@ -25,11 +25,7 @@ local function CoerceParameters(parameters)
     return coerced
 end
 
-function Driver:Connect(instance)
-    instance:OnConnected()
-end
-
-function Driver:RawQuery(instance, query, callback, flags, ...)
+local function ExecuteQuery(query, ...)
     local parameters = { ... }
     if ( istable(parameters[1]) ) then
         parameters = parameters[1]
@@ -43,17 +39,77 @@ function Driver:RawQuery(instance, query, callback, flags, ...)
     end
 
     if ( result == false ) then
-        local errorMsg = sql.LastError() or "Unknown SQL error"
-        GLuaDB.Error(string.format("[mysql] SQL Query Error!\nQuery: %s\n%s\n", query, errorMsg))
+        return false, false, nil, sql.LastError() or "Unknown SQL error"
+    end
+
+    return result, true, tonumber(sql.QueryValue("SELECT last_insert_rowid()")), nil
+end
+
+function Driver:Connect(instance)
+    instance:OnConnected()
+end
+
+function Driver:RawQuery(instance, query, callback, flags, ...)
+    local result, status, lastID, errorText = ExecuteQuery(query, ...)
+    if ( !status ) then
+        GLuaDB.Error(string.format("[mysql] SQL Query Error!\nQuery: %s\n%s\n", query, tostring(errorText)))
         return
     end
 
     if ( callback ) then
-        local lastID = tonumber(sql.QueryValue("SELECT last_insert_rowid()"))
-        if ( GLuaDB.InvokeCallback(callback, result, true, lastID) ) then
+        if ( GLuaDB.InvokeCallback(callback, result, status, lastID) ) then
             GLuaDB.Debug(true, string.format("[mysql] Query Success: %s\n", query))
         end
     end
+end
+
+function Driver:BeginTransaction(instance, tx)
+    local _, status, _, errorText = ExecuteQuery("BEGIN TRANSACTION")
+    if ( !status ) then
+        tx:_OpenFailed(errorText)
+        return
+    end
+
+    tx:_Opened()
+end
+
+function Driver:QueryTransaction(instance, tx, query, callback, flags, ...)
+    local result, status, lastID, errorText = ExecuteQuery(query, ...)
+    if ( !status ) then
+        GLuaDB.Error(string.format("[mysql] SQL Query Error!\nQuery: %s\n%s\n", query, tostring(errorText)))
+        callback(false, false, nil, errorText)
+        return
+    end
+
+    callback(result, true, lastID, nil)
+end
+
+function Driver:CommitTransaction(instance, tx, callback)
+    local result, status, _, errorText = ExecuteQuery("COMMIT")
+    if ( !status ) then
+        GLuaDB.Error("[mysql] Transaction Error! COMMIT failed: " .. tostring(errorText) .. "\n")
+        callback(false, false, nil, errorText)
+        return
+    end
+
+    callback(result, true, 0, nil)
+end
+
+function Driver:RollbackTransaction(instance, tx, callback)
+    local result, status, _, errorText = ExecuteQuery("ROLLBACK")
+    if ( !status ) then
+        GLuaDB.Error("[mysql] Transaction Error! ROLLBACK failed: " .. tostring(errorText) .. "\n")
+        callback(false, false, nil, errorText)
+        return
+    end
+
+    callback(result, true, 0, nil)
+end
+
+function Driver:CloseTransaction(instance, tx)
+end
+
+function Driver:OnTransactionClosed(instance, tx)
 end
 
 function Driver:Escape(instance, text)
